@@ -1,0 +1,11 @@
+node_modules/
+.next/
+out/
+tsconfig.tsbuildinfo
+.env
+.env.local
+.env.*.local
+.ledgerpulse-data/
+npm-debug.log*
+.DS_Store
+Thumbs.db
