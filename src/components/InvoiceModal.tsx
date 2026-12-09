@@ -2,13 +2,13 @@
 
 import React, { useState } from "react";
 import { FileText, Printer, X } from "lucide-react";
-import type { BusinessProfile } from "@/lib/types";
+import type { BusinessProfile, LedgerTransaction } from "@/lib/types";
 
 interface InvoiceModalProps {
   open: boolean;
   profile: BusinessProfile;
   onClose: () => void;
-  onCreated: () => void;
+  onCreated: (tx: LedgerTransaction) => void;
 }
 
 export function InvoiceModal({
@@ -35,27 +35,33 @@ export function InvoiceModal({
     setSubmitting(true);
     setError(null);
     try {
+      const today = new Date().toISOString().slice(0, 10);
       const due = new Date(Date.now() + (Number(dueDays) || 7) * 86_400_000)
         .toISOString()
         .slice(0, 10);
 
-      const res = await fetch("/api/transactions", {
+      const newTx: LedgerTransaction = {
+        id: `tx-${Date.now().toString(36)}`,
+        date: today,
+        dueDate: due,
+        type: "income",
+        category: "services",
+        counterparty: customer.trim(),
+        description: description.trim(),
+        amount: numericAmount,
+        taxAmount,
+        status: "pending",
+        invoiceNumber: `INV-${Math.floor(2050 + Math.random() * 800)}`
+      };
+
+      // Best-effort server sync; client state + localStorage remain authoritative across serverless lambdas
+      fetch("/api/transactions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          type: "income",
-          category: "services",
-          counterparty: customer,
-          description,
-          amount: numericAmount,
-          taxAmount,
-          status: "pending",
-          dueDate: due
-        })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to save invoice");
-      onCreated();
+        body: JSON.stringify(newTx)
+      }).catch(() => {});
+
+      onCreated(newTx);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save invoice");

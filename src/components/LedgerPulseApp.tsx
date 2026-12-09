@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   ArrowDownRight,
@@ -12,15 +12,23 @@ import {
   FilePlus2,
   KeyRound,
   MessageSquare,
+  Mic,
+  MicOff,
   RotateCcw,
   Send,
+  Settings2,
   Sparkles,
   Trash2,
   Wallet
 } from "lucide-react";
 import { CashflowCharts } from "@/components/CashflowCharts";
 import { InvoiceModal } from "@/components/InvoiceModal";
-import { buildPaymentReminder } from "@/lib/analytics/cashflow";
+import {
+  buildPaymentReminder,
+  computeCashflowMetrics,
+  generateAdvisorInsight
+} from "@/lib/analytics/cashflow";
+import { DEFAULT_PROFILE, SEED_TRANSACTIONS } from "@/lib/data/seed";
 import type {
   BusinessProfile,
   CashflowMetrics,
@@ -37,11 +45,23 @@ interface LedgerPulseAppProps {
   initialInsight: string;
 }
 
+const STORAGE_KEY = "ledgerpulse_state_v1";
+
 const EXAMPLE_PROMPTS = [
   "Sold 12 pastry boxes to Metro Tech for $360 pending 7 days",
   "Paid $145 wholesale coffee beans supplier today",
   "Invoiced Horizon Dental $520 for holiday catering overdue 4 days"
 ];
+
+interface SpeechRecognitionLike {
+  lang: string;
+  interimResults: boolean;
+  onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
 
 export function LedgerPulseApp({
   initialProfile,
@@ -52,13 +72,13 @@ export function LedgerPulseApp({
   const [profile, setProfile] = useState<BusinessProfile>(initialProfile);
   const [transactions, setTransactions] =
     useState<LedgerTransaction[]>(initialTransactions);
-  const [metrics, setMetrics] = useState<CashflowMetrics>(initialMetrics);
-  const [insight, setInsight] = useState<string>(initialInsight);
 
   const [promptInput, setPromptInput] = useState("");
   const [geminiKey, setGeminiKey] = useState("");
   const [showKeyInput, setShowKeyInput] = useState(false);
+  const [showProfileEditor, setShowProfileEditor] = useState(false);
   const [parsing, setParsing] = useState(false);
+  const [listening, setListening] = useState(false);
   const [lastParsed, setLastParsed] = useState<{
     parsed: CopilotParseOutput;
     mode: string;
@@ -71,17 +91,53 @@ export function LedgerPulseApp({
   const [selectedTone, setSelectedTone] = useState<ReminderTone>("friendly");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
 
-  async function refreshLedger() {
-    const res = await fetch("/api/transactions", { cache: "no-store" });
-    if (!res.ok) return;
-    const data = await res.json();
-    setProfile(data.profile);
-    setTransactions(data.transactions);
-    setMetrics(data.metrics);
-    setInsight(data.insight);
+  // Hydrate persisted state from localStorage so serverless deploys keep user changes across reloads
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(STORAGE_KEY);
+      if (!saved) return;
+      const parsed = JSON.parse(saved) as {
+        profile?: BusinessProfile;
+        transactions?: LedgerTransaction[];
+      };
+      if (parsed.profile && Array.isArray(parsed.transactions)) {
+        setProfile(parsed.profile);
+        setTransactions(parsed.transactions);
+      }
+    } catch {
+      // Ignore malformed localStorage
+    }
+  }, []);
+
+  function commitState(nextProfile: BusinessProfile, nextTx: LedgerTransaction[]) {
+    setProfile(nextProfile);
+    setTransactions(nextTx);
+    try {
+      window.localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ profile: nextProfile, transactions: nextTx })
+      );
+    } catch {
+      // Ignore quota errors
+    }
   }
+
+  const metrics = useMemo(
+    () =>
+      transactions === initialTransactions && profile === initialProfile
+        ? initialMetrics
+        : computeCashflowMetrics(transactions, profile),
+    [transactions, profile, initialTransactions, initialProfile, initialMetrics]
+  );
+
+  const insight = useMemo(
+    () =>
+      transactions === initialTransactions && profile === initialProfile
+        ? initialInsight
+        : generateAdvisorInsight(metrics, profile),
+    [metrics, profile, transactions, initialTransactions, initialProfile, initialInsight]
+  );
 
   async function handleCopilotSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -98,59 +154,92 @@ export function LedgerPulseApp({
         })
       });
       const data = await res.json();
-      if (res.ok) {
-        setLastParsed({ parsed: data.parsed, mode: data.mode });
+      if (res.ok && data.parsed) {
+        const parsed = data.parsed as CopilotParseOutput;
+        const today = new Date();
+        const dueDate =
+          parsed.status !== "paid"
+            ? new Date(today.getTime() + parsed.dueInDays * 86_400_000)
+                .toISOString()
+                .slice(0, 10)
+            : undefined;
+        const taxAmount =
+          parsed.type === "income"
+            ? Number(((parsed.amount * parsed.taxRatePct) / 100).toFixed(2))
+            : 0;
+
+        const created: LedgerTransaction = data.transaction ?? {
+          id: `tx-${Date.now().toString(36)}`,
+          date: today.toISOString().slice(0, 10),
+          dueDate,
+          type: parsed.type,
+          category: parsed.category,
+          counterparty: parsed.counterparty,
+          description: parsed.description,
+          amount: parsed.amount,
+          taxAmount,
+          status: parsed.status,
+          invoiceNumber:
+            parsed.type === "income" && parsed.status !== "paid"
+              ? `INV-${Math.floor(2050 + Math.random() * 800)}`
+              : undefined
+        };
+
+        setLastParsed({ parsed, mode: data.mode });
         setPromptInput("");
-        await refreshLedger();
+        commitState(profile, [created, ...transactions]);
       }
     } finally {
       setParsing(false);
     }
   }
 
-  async function handleStatusChange(id: string, status: PaymentStatus) {
-    setBusy(true);
-    try {
-      const res = await fetch(`/api/transactions/${id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status })
-      });
-      if (res.ok) {
-        await refreshLedger();
-      }
-    } finally {
-      setBusy(false);
+  function handleVoiceEntry() {
+    if (listening) return;
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionLike;
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+    };
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setPromptInput("Sold 8 cold brew packs to Summit Clinic for $195 pending 5 days");
+      return;
     }
+    const rec = new SpeechRec();
+    rec.lang = "en-US";
+    rec.interimResults = false;
+    setListening(true);
+    rec.onresult = (ev) => {
+      const spoken = ev.results?.[0]?.[0]?.transcript;
+      if (spoken) setPromptInput(spoken);
+    };
+    rec.onerror = () => setListening(false);
+    rec.onend = () => setListening(false);
+    rec.start();
   }
 
-  async function handleDelete(id: string) {
-    setBusy(true);
-    try {
-      const res = await fetch(`/api/transactions/${id}`, { method: "DELETE" });
-      if (res.ok) {
-        await refreshLedger();
-      }
-    } finally {
-      setBusy(false);
-    }
+  function handleStatusChange(id: string, status: PaymentStatus) {
+    const next = transactions.map((t) => (t.id === id ? { ...t, status } : t));
+    commitState(profile, next);
+    fetch(`/api/transactions/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status })
+    }).catch(() => {});
   }
 
-  async function handleResetDemo() {
-    setBusy(true);
-    try {
-      const res = await fetch("/api/transactions", { method: "DELETE" });
-      if (res.ok) {
-        const data = await res.json();
-        setProfile(data.profile);
-        setTransactions(data.transactions);
-        setMetrics(data.metrics);
-        setInsight(data.insight);
-        setLastParsed(null);
-      }
-    } finally {
-      setBusy(false);
-    }
+  function handleDelete(id: string) {
+    const next = transactions.filter((t) => t.id !== id);
+    commitState(profile, next);
+    fetch(`/api/transactions/${id}`, { method: "DELETE" }).catch(() => {});
+  }
+
+  function handleResetDemo() {
+    const freshProfile = structuredClone(DEFAULT_PROFILE);
+    const freshTx = structuredClone(SEED_TRANSACTIONS);
+    setLastParsed(null);
+    commitState(freshProfile, freshTx);
+    fetch("/api/transactions", { method: "DELETE" }).catch(() => {});
   }
 
   function exportCsv() {
@@ -239,9 +328,14 @@ export function LedgerPulseApp({
                 <span className="text-base font-bold tracking-tight text-slate-900">
                   LedgerPulse
                 </span>
-                <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                <button
+                  type="button"
+                  onClick={() => setShowProfileEditor((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100"
+                >
                   {profile.businessName}
-                </span>
+                  <Settings2 className="h-3 w-3" />
+                </button>
               </div>
               <p className="text-xs text-slate-500">
                 Smart Bookkeeping, Cashflow Runway &amp; Invoice Copilot
@@ -284,7 +378,6 @@ export function LedgerPulseApp({
             <button
               type="button"
               onClick={handleResetDemo}
-              disabled={busy}
               title="Reset demo data"
               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-slate-500 hover:bg-slate-50"
             >
@@ -306,6 +399,53 @@ export function LedgerPulseApp({
                 placeholder="Paste AIza... key for live Gemini classification"
                 className="w-72 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs focus:border-indigo-500 focus:outline-none"
               />
+            </div>
+          </div>
+        )}
+
+        {showProfileEditor && (
+          <div className="border-t border-slate-100 bg-slate-50 px-4 py-2.5">
+            <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-3 text-xs">
+              <label className="flex items-center gap-1.5 text-slate-600">
+                <span>Business:</span>
+                <input
+                  value={profile.businessName}
+                  onChange={(e) =>
+                    commitState({ ...profile, businessName: e.target.value }, transactions)
+                  }
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-slate-900"
+                />
+              </label>
+              <label className="flex items-center gap-1.5 text-slate-600">
+                <span>Starting Cash ($):</span>
+                <input
+                  type="number"
+                  value={profile.startingCashBalance}
+                  onChange={(e) =>
+                    commitState(
+                      { ...profile, startingCashBalance: Math.max(0, Number(e.target.value) || 0) },
+                      transactions
+                    )
+                  }
+                  className="w-28 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-slate-900"
+                />
+              </label>
+              <label className="flex items-center gap-1.5 text-slate-600">
+                <span>Tax (%):</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="30"
+                  value={profile.taxRatePct}
+                  onChange={(e) =>
+                    commitState(
+                      { ...profile, taxRatePct: Math.min(30, Math.max(0, Number(e.target.value) || 0)) },
+                      transactions
+                    )
+                  }
+                  className="w-20 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-slate-900"
+                />
+              </label>
             </div>
           </div>
         )}
@@ -335,6 +475,19 @@ export function LedgerPulseApp({
               placeholder='e.g. "Sold 12 coffee bags to BlueOak Cafe for $280 pending 7 days" or "Paid $95 electric bill"'
               className="flex-1 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none"
             />
+            <button
+              type="button"
+              onClick={handleVoiceEntry}
+              title="Speak entry via browser microphone"
+              className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-3.5 py-2.5 text-xs font-medium transition ${
+                listening
+                  ? "border-rose-300 bg-rose-50 text-rose-700"
+                  : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+              {listening ? "Listening..." : "Speak"}
+            </button>
             <button
               type="submit"
               disabled={parsing || !promptInput.trim()}
@@ -539,8 +692,7 @@ export function LedgerPulseApp({
                       <button
                         type="button"
                         onClick={() => handleStatusChange(inv.id, "paid")}
-                        disabled={busy}
-                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500"
                       >
                         <CheckCircle2 className="h-3.5 w-3.5" />
                         Mark Paid
@@ -647,7 +799,6 @@ export function LedgerPulseApp({
                           <button
                             type="button"
                             onClick={() => handleStatusChange(tx.id, "paid")}
-                            disabled={busy}
                             className="rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100"
                           >
                             Mark Paid
@@ -656,7 +807,6 @@ export function LedgerPulseApp({
                         <button
                           type="button"
                           onClick={() => handleDelete(tx.id)}
-                          disabled={busy}
                           title="Delete entry"
                           className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                         >
@@ -676,7 +826,7 @@ export function LedgerPulseApp({
         open={invoiceModalOpen}
         profile={profile}
         onClose={() => setInvoiceModalOpen(false)}
-        onCreated={refreshLedger}
+        onCreated={(newTx) => commitState(profile, [newTx, ...transactions])}
       />
     </div>
   );
